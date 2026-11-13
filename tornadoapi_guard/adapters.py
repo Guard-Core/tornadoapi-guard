@@ -58,7 +58,8 @@ class TornadoGuardRequest:
 
     @property
     def headers(self) -> Mapping[str, str]:
-        return self._request.headers
+        deferred = getattr(self._state, "guard_deferred_headers", None)
+        return self._request.headers if deferred is None else deferred
 
     @property
     def query_params(self) -> Mapping[str, str]:
@@ -92,6 +93,27 @@ class TornadoGuardRequest:
             "path": self._request.path,
             "method": self._request.method,
         }
+
+
+class HeldBodyRequest(TornadoGuardRequest):
+    """The request as the engine's body scan sees it once a streamed body is held:
+    the real headers and the bytes held so far, nothing read from the socket."""
+
+    def __init__(self, handler: RequestHandler, held: bytes) -> None:
+        super().__init__(handler)
+        self._held = held
+
+    @property
+    def headers(self) -> Mapping[str, str]:
+        return self._request.headers
+
+    async def body(self) -> bytes:
+        return self._held
+
+    async def read_body_prefix_until_idle(
+        self, max_bytes: int, idle_timeout: float
+    ) -> bytes:
+        return self._held[: max(max_bytes, 0)]
 
 
 class TornadoGuardResponse:
