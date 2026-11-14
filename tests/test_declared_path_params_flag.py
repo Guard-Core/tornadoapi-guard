@@ -172,7 +172,7 @@ def _late_route(
 ) -> list[tuple[str, type[tornado.web.RequestHandler]]]:
     class Late(SecurityHandler):
         @decorator.detection_exclusion(path_params={name})
-        def get(self, late_id: str) -> None:
+        def get(self, **_path: str) -> None:
             self.write("ok")
 
     return [(r"/late/(?P<late_id>[0-9]+)", Late)]
