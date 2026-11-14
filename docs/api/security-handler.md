@@ -177,7 +177,7 @@ If a handler inherits from `SecurityHandler` (or `SecurityWebSocketHandler`) but
 - With `fail_on_misconfiguration=True` (the default since 5.0.0) the request is refused with a `500` and a `MisconfigurationError` is logged.
 - With `fail_on_misconfiguration=False` the request is served unguarded and a warning is logged once per application.
 
-The flag is read from a `SecurityMiddleware` stored under another settings key (the usual typo), and the message names that key. With no middleware anywhere in the settings there is no configuration to read the flag from, so the request is refused.
+The error carries the stable misconfiguration kind `adapter.middleware_unwired` (`error.kinds`), and the warning's log record carries it in `problems`. The flag is read from a `SecurityMiddleware` stored under another settings key (the usual typo), and the message names that key. With no middleware anywhere in the settings there is no configuration to read the flag from, so the request is refused.
 
 To use a handler in a test fixture without a middleware, subclass `tornado.web.RequestHandler` instead.
 
