@@ -10,6 +10,7 @@ import tornado.web
 from tornado.httpclient import AsyncHTTPClient
 from tornado.routing import PathMatches
 
+from tests.offline_cloud_ranges import load_offline_cloud_ranges
 from tests.redis_isolation import REDIS_PREFIX, REDIS_URL, close_redis_of
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -102,6 +103,7 @@ async def example_server(
     module = _load_example(request.param, monkeypatch)
     app = module.build_application()
     await module.security_middleware.initialize()
+    await load_offline_cloud_ranges(module.security_config)
     sockets = tornado.netutil.bind_sockets(0, "127.0.0.1")
     server = tornado.httpserver.HTTPServer(app)
     server.add_sockets(sockets)

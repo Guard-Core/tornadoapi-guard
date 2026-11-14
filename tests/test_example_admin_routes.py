@@ -14,6 +14,7 @@ import tornado.netutil
 from guard_core.handlers.ipban_handler import ip_ban_manager_for
 from tornado.httpclient import AsyncHTTPClient
 
+from tests.offline_cloud_ranges import load_offline_cloud_ranges
 from tests.redis_isolation import REDIS_PREFIX, REDIS_URL, close_redis_of
 
 EXAMPLE_MAIN = (
@@ -49,6 +50,7 @@ async def example(
     module = _load_simple_app(monkeypatch)
     app = module.build_application()
     await module.security_middleware.initialize()
+    await load_offline_cloud_ranges(module.security_config)
     sockets = tornado.netutil.bind_sockets(0, "127.0.0.1")
     server = tornado.httpserver.HTTPServer(app)
     server.add_sockets(sockets)
