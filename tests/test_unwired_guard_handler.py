@@ -2,21 +2,25 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 import tornado.httpserver
 import tornado.netutil
 import tornado.web
 import tornado.websocket
+from guard_core.exceptions import MisconfigurationError
 from guard_core.models import SecurityConfig
 from tornado.httpclient import AsyncHTTPClient, HTTPClientError, HTTPRequest
+from tornado.web import RequestHandler
 
 from tornadoapi_guard import (
     SecurityHandler,
     SecurityMiddleware,
     SecurityWebSocketHandler,
 )
+from tornadoapi_guard.handler import _report_unwired_guard
 
 
 class Open(SecurityHandler):
@@ -116,3 +120,42 @@ async def test_a_websocket_upgrade_without_the_middleware_is_refused(
         )
 
     assert refused.value.code == 500
+
+
+class _Application:
+    def __init__(self, settings: dict[str, Any]) -> None:
+        self.settings = settings
+
+
+def _handler_of(settings: dict[str, Any]) -> RequestHandler:
+    return cast(RequestHandler, SimpleNamespace(application=_Application(settings)))
+
+
+def test_the_refusal_without_any_middleware_carries_the_engine_kind() -> None:
+    with pytest.raises(MisconfigurationError) as refused:
+        _report_unwired_guard(_handler_of({}))
+
+    assert [problem.kind for problem in refused.value.problems] == [
+        "adapter.middleware_unwired"
+    ]
+
+
+def test_the_refusal_with_a_misnamed_middleware_carries_the_engine_kind() -> None:
+    handler = _handler_of({"security_middlware": _middleware()})
+    with pytest.raises(MisconfigurationError) as refused:
+        _report_unwired_guard(handler)
+
+    assert [problem.kind for problem in refused.value.problems] == [
+        "adapter.middleware_unwired"
+    ]
+
+
+def test_the_flag_off_warning_carries_the_engine_kind(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    handler = _handler_of({"x": _middleware(fail_on_misconfiguration=False)})
+    with caplog.at_level(logging.WARNING, logger="guard_core.models"):
+        _report_unwired_guard(handler)
+
+    (record,) = [r for r in caplog.records if "serve unguarded" in r.getMessage()]
+    assert getattr(record, "problems", None) == (("adapter.middleware_unwired", None),)

@@ -75,9 +75,7 @@ fix:
 vulture:
 	@echo "Finding dead code with Vulture..."
 	@echo ''
-#	@uv run vulture
-#	@uv run vulture --verbose
-	@uv run vulture vulture_whitelist.py
+	@uv run vulture
 	@find . -type d \( -name "__pycache__" -o -name ".pytest_cache" -o -name ".ruff_cache" -o -name ".mypy_cache" \) -exec rm -rf {} + 2>/dev/null; find . -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete 2>/dev/null; true
 
 # Security scan with Bandit

@@ -9,8 +9,12 @@ from collections.abc import Awaitable
 from contextvars import Token
 from typing import Protocol
 
-from guard_core.adapter_support import AppScope, hold_app_scope, release_app_scope
-from guard_core.exceptions import MisconfigurationError
+from guard_core.adapter_support import (
+    AppScope,
+    hold_app_scope,
+    release_app_scope,
+    report_unwired_adapter,
+)
 from tornado.httputil import HTTPHeaders
 from tornado.web import OutputTransform, RequestHandler
 from tornado.websocket import WebSocketHandler
@@ -50,18 +54,14 @@ def _report_unwired_guard(handler: RequestHandler) -> None:
         "The application settings have no SecurityMiddleware under "
         '"security_middleware", so this guarded handler would serve unguarded.'
     )
-    if misnamed is not None:
-        message += f' One sits under "{misnamed[0]}": rename that setting.'
-    fail = True if misnamed is None else misnamed[1].config.fail_on_misconfiguration
-    if fail:
-        raise MisconfigurationError(
-            f"{message} Set fail_on_misconfiguration=False to serve anyway.", []
-        )
-    if handler.application not in _unwired_reported:
+    if misnamed is None:
+        report_unwired_adapter(None, message, logger=_unwired_logger, stacklevel=1)
+        return
+    message += f' One sits under "{misnamed[0]}": rename that setting.'
+    config = misnamed[1].config
+    if config.fail_on_misconfiguration or handler.application not in _unwired_reported:
         _unwired_reported.add(handler.application)
-        _unwired_logger.warning(
-            f"{message} fail_on_misconfiguration=False keeps serving it."
-        )
+        report_unwired_adapter(config, message, logger=_unwired_logger, stacklevel=1)
 
 
 async def _guard_handshake_or_request(handler: RequestHandler) -> None:

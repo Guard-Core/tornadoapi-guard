@@ -89,7 +89,7 @@ def build_unguarded_and_empty(decorator: SecurityDecorator) -> Routes:
 
     class Headers(SecurityHandler):
         @decorator.detection_exclusion(headers={"x-trace"})
-        def get(self, y: str) -> None:
+        def get(self, **_path: str) -> None:
             self.write("ok")
 
     return [(r"/items/(?P<x>[0-9]+)", Plain), (r"/headers/(?P<y>[0-9]+)", Headers)]
