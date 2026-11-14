@@ -11,9 +11,15 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from guard_core import apply_security_headers_settings
-from guard_core.adapter_support import Problem, observe_sampled_key
+from guard_core.adapter_support import (
+    Problem,
+    capped_body_fetch_size,
+    observe_sampled_key,
+    resolve_inspect_cap,
+)
 from guard_core.core.behavioral import BehavioralContext, BehavioralProcessor
 from guard_core.core.bypass import BypassContext, BypassHandler
+from guard_core.core.checks.helpers import get_cached_detection_result
 from guard_core.core.checks.pipeline import SecurityCheckPipeline
 from guard_core.core.checks.route_prefixes import regex_route_prefix
 from guard_core.core.events import MetricsCollector, SecurityEventBus
@@ -64,6 +70,7 @@ from tornadoapi_guard._route_gate_host import (
     route_signature,
 )
 from tornadoapi_guard.adapters import (
+    HeldBodyRequest,
     TornadoGuardRequest,
     TornadoGuardResponse,
     TornadoResponseFactory,
@@ -224,6 +231,9 @@ def _sample_init_outage_line() -> bool:
     )
 
 
+_BODY_SCAN_CHECK = "suspicious_activity"
+_DETECTION_NOT_RUN = frozenset({"not_enabled", "disabled_by_decorator"})
+_BODY_SCAN_CHECKS = frozenset({_BODY_SCAN_CHECK, "request_size_content"})
 _PIPELINE_NOT_INITIALIZED = (
     "The security pipeline is not built: the middleware handled a request "
     "before initialize() completed"
@@ -685,6 +695,64 @@ class SecurityMiddleware:
         return await self._process_behavioral_usage(
             guard_request, client_ip, route_config
         )
+
+    async def streamed_body_scan_applies(self, handler: RequestHandler) -> bool:
+        pipeline = self.security_pipeline
+        state = get_guard_state(handler)
+        guard_request: TornadoGuardRequest | None = getattr(
+            state, "guard_request", None
+        )
+        if (
+            pipeline is None
+            or guard_request is None
+            or getattr(state, "is_whitelisted", False)
+            or all(c.check_name != _BODY_SCAN_CHECK for c in pipeline.checks)
+        ):
+            return False
+        route_config: RouteConfig | None = getattr(state, "route_config", None)
+        scan_body = (
+            self.config.detection_scan_body
+            if route_config is None or route_config.detection_scan_body is None
+            else route_config.detection_scan_body
+        )
+        if not scan_body:
+            return False
+        # The first pass cached the engine's own verdict on whether it scans this
+        # request at all (detection off, a route decorator, a bypass), so it is read
+        # back instead of re-derived.
+        first_pass = await get_cached_detection_result(
+            guard_request,
+            route_config,
+            self.config,
+            self.route_resolver.should_bypass_check,
+        )
+        return first_pass.trigger_info not in _DETECTION_NOT_RUN
+
+    async def streamed_body_hold_limit(self, handler: RequestHandler) -> int:
+        # The bytes the engine asks a request's reader for: its inspect limit and the
+        # overlap that catches a pattern straddling that limit.
+        route_config = getattr(get_guard_state(handler), "route_config", None)
+        content_type = handler.request.headers.get("Content-Type")
+        cap = resolve_inspect_cap(self.config, route_config, content_type)
+        return await capped_body_fetch_size(cap)
+
+    async def scan_held_streamed_body(
+        self, handler: RequestHandler, held: bytes
+    ) -> GuardResponse | None:
+        pipeline = self.security_pipeline
+        if pipeline is None:
+            raise RuntimeError(_PIPELINE_NOT_INITIALIZED)
+        guard_request = HeldBodyRequest(handler, held)
+        body_checks = [
+            check for check in pipeline.checks if check.check_name in _BODY_SCAN_CHECKS
+        ]
+        # A pipeline of the checks that read the body, so a failing check and a
+        # block go through the same error and block handling as in the first pass.
+        body_pipeline = SecurityCheckPipeline(body_checks, pipeline.muted_check_logs)
+        blocking = await body_pipeline.execute(guard_request)
+        if blocking is not None:
+            self._inject_cors(blocking, guard_request.headers)
+        return blocking
 
     async def _process_behavioral_usage(
         self,

@@ -1,15 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 import logging
 import weakref
+from collections.abc import Awaitable
 from contextvars import Token
+from typing import Protocol
 
 from guard_core.adapter_support import AppScope, hold_app_scope, release_app_scope
 from guard_core.exceptions import MisconfigurationError
+from tornado.httputil import HTTPHeaders
 from tornado.web import OutputTransform, RequestHandler
 from tornado.websocket import WebSocketHandler
 
+from tornadoapi_guard._streamed_body import (
+    StreamedBodyGuard,
+    streamed_body_is_declared,
+)
 from tornadoapi_guard.adapters import apply_guard_response, get_guard_state
 from tornadoapi_guard.middleware import SecurityMiddleware
 
@@ -66,6 +75,25 @@ async def _guard_handshake_or_request(handler: RequestHandler) -> None:
         apply_guard_response(handler, early)
 
 
+class _Verb(Protocol):
+    def __call__(self, *args: bytes, **kwargs: bytes) -> Awaitable[None] | None: ...
+
+
+def _after_body_scan(guard: StreamedBodyGuard, verb: _Verb) -> _Verb:
+    # The end of a chunked body has no signal before the verb dispatch: tornado's
+    # _execute awaits the body, then calls the verb. A body not yet scanned (no
+    # declared length, shorter than the limit) is scanned here, before the verb's code.
+    @functools.wraps(verb)
+    async def run(*args: bytes, **kwargs: bytes) -> None:
+        if not await guard.scan_and_release():
+            return
+        result = verb(*args, **kwargs)
+        if inspect.isawaitable(result):
+            await result
+
+    return run
+
+
 class SecurityHandler(RequestHandler):
     _guard_scope_token: Token[AppScope | None] | None = None
 
@@ -73,10 +101,53 @@ class SecurityHandler(RequestHandler):
         middleware = _security_middleware_of(self)
         if middleware is not None:
             self._guard_scope_token = hold_app_scope(middleware.config)
+        deferred = middleware is not None and self._streams_a_declared_body()
+        if deferred:
+            self._defer_body_to_the_stream()
         await _guard_handshake_or_request(self)
         if middleware is not None and self._guard_scope_token is None:
             # The app's first request builds its scope inside the pipeline.
             self._guard_scope_token = hold_app_scope(middleware.config)
+        if deferred and middleware is not None:
+            get_guard_state(self).guard_deferred_headers = None
+            await self._hold_streamed_body_for_scan(middleware)
+
+    def _streams_a_declared_body(self) -> bool:
+        return getattr(self, "_stream_request_body", False) and (
+            streamed_body_is_declared(self)
+        )
+
+    def _defer_body_to_the_stream(self) -> None:
+        # prepare() runs before the first data_received(), so the pipeline cannot read
+        # this body: it sees a request that declares none, and the body is scanned
+        # from the held chunks (see StreamedBodyGuard) before user code sees any.
+        headers = HTTPHeaders(self.request.headers)
+        for name in ("Content-Length", "Transfer-Encoding"):
+            headers.pop(name, None)
+        get_guard_state(self).guard_deferred_headers = headers
+
+    async def _hold_streamed_body_for_scan(
+        self, middleware: SecurityMiddleware
+    ) -> None:
+        state = get_guard_state(self)
+        if (
+            self._finished
+            or not getattr(state, "guard_response_pass", False)
+            or not await middleware.streamed_body_scan_applies(self)
+        ):
+            return
+        guard = StreamedBodyGuard(
+            self,
+            middleware,
+            await middleware.streamed_body_hold_limit(self),
+            self.data_received,
+        )
+        # Instance attributes: a subclass's own data_received and verb are what the
+        # guard wraps, and tornado looks both up on the instance.
+        attributes = vars(self)
+        attributes["data_received"] = guard.data_received
+        verb = (self.request.method or "").lower()
+        attributes[verb] = _after_body_scan(guard, getattr(self, verb))
 
     async def _execute(
         self, transforms: list[OutputTransform], *args: bytes, **kwargs: bytes
