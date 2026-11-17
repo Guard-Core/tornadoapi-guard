@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import weakref
 from collections import OrderedDict
+from collections.abc import Iterable
 
 from guard_core.core.checks.pipeline import SecurityCheckPipeline
 from guard_core.decorators.base import BaseSecurityDecorator
@@ -10,12 +11,12 @@ from tornado.httputil import (
     HTTPServerRequest,
     RequestStartLine,
 )
+from tornado.routing import Rule
 from tornado.web import (
     Application,
     RequestHandler,
 )
 
-from tornadoapi_guard._route_gate_host import route_gate_host, route_signature
 from tornadoapi_guard._route_templates import (
     _ROUTE_TEMPLATE_CACHE_SIZE,
     _bounded_key_part,
@@ -89,26 +90,11 @@ class _RouteResolution:
         application = self._live_application()
         return () if application is None else handlers_reached_by(application, path)
 
-    def _route_template_of(self, path: str) -> str | None:
-        application = self._live_application()
-        if application is None:
-            return None
-        rules = application.default_router.rules
-        signature = route_signature() or self._route_signatures.of(application)
-        if signature != self._route_template_signature:
-            self._route_template_cache.clear()
-            self._route_template_signature = signature
+    def _route_template_after_miss(
+        self, rules: Iterable[Rule], host: str, path: str
+    ) -> str | None:
         cache = self._route_template_cache
-        host = route_gate_host()
-        # The lookup depends on the request's Host (virtual hosts), so the key does
-        # too. An attacker-sized path or Host is keyed by its hash (randomized per
-        # process, so a collision cannot be built): the cache holds at most 4096 short
-        # keys. Only a pair that is not cached under its own text pays for the length
-        # check.
         raw = (host, path)
-        if raw in cache:
-            cache.move_to_end(raw)
-            return cache[raw]
         key = (_bounded_key_part(host), _bounded_key_part(path))
         if key != raw and key in cache:
             cache.move_to_end(key)

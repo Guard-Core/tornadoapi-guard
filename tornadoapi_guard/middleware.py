@@ -57,6 +57,7 @@ from tornadoapi_guard._route_gate_host import (
     hold_route_signature,
     release_route_gate_host,
     release_route_signature,
+    route_gate_host,
     route_signature,
 )
 from tornadoapi_guard._route_resolution import _RouteResolution
@@ -257,7 +258,26 @@ class SecurityMiddleware(_RouteResolution):
         return self._resolve_route_handlers(path)
 
     def route_template(self, path: str) -> str | None:
-        return self._route_template_of(path)
+        application = self._live_application()
+        if application is None:
+            return None
+        rules = application.default_router.rules
+        signature = route_signature() or self._route_signatures.of(application)
+        if signature != self._route_template_signature:
+            self._route_template_cache.clear()
+            self._route_template_signature = signature
+        cache = self._route_template_cache
+        host = route_gate_host()
+        # The lookup depends on the request's Host (virtual hosts), so the key does
+        # too. An attacker-sized path or Host is keyed by its hash (randomized per
+        # process, so a collision cannot be built): the cache holds at most 4096 short
+        # keys. Only a pair that is not cached under its own text pays for the length
+        # check.
+        raw = (host, path)
+        if raw in cache:
+            cache.move_to_end(raw)
+            return cache[raw]
+        return self._route_template_after_miss(rules, host, path)
 
     async def static_file_exists(self, path: str) -> bool:
         return await self._static_file_exists(path)
