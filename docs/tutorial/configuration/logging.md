@@ -30,6 +30,7 @@ config = SecurityConfig(
 
 - Console output is **always enabled** for visibility
 - File logging is **optional** and only enabled when `custom_log_file` is set
+- If the file cannot be created or opened (a read-only file system, a missing permission), the middleware logs a `Failed to create log file` warning at startup and keeps logging to the console only; it does not raise.
 - All TornadoAPI Guard components use the `tornadoapi_guard.*` namespace
 
 ___
@@ -232,7 +233,7 @@ import tornado.web
 from tornadoapi_guard import SecurityConfig, SecurityHandler, SecurityMiddleware
 
 config = SecurityConfig(
-    custom_log_file="/var/log/tornadoapi-guard/security.log",
+    custom_log_file="security.log",
     log_request_level=None,
     log_suspicious_level="WARNING",
     enable_redis=True,
