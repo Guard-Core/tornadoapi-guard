@@ -278,16 +278,16 @@ markers = [
 ]
 ```
 
-Tests need a reachable Redis at `localhost:6379` (or set `REDIS_URL`).
+Tests need a reachable Redis at `localhost:6538` (or set `REDIS_URL`).
 
 ### Run Specific Tests
 
 ```bash
 # Run specific test file
-REDIS_URL=redis://localhost:6379 uv run pytest tests/test_adapters.py -v
+REDIS_URL=redis://localhost:6538 uv run pytest tests/test_adapters.py -v
 
 # Run with pattern matching
-REDIS_URL=redis://localhost:6379 uv run pytest -k "adapter" -v
+REDIS_URL=redis://localhost:6538 uv run pytest -k "adapter" -v
 ```
 
 ## Code Quality Standards
