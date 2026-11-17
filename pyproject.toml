@@ -192,6 +192,10 @@ follow_imports = "skip"
 module = "guard_agent"
 ignore_missing_imports = true
 
+[[tool.mypy.overrides]]
+module = "radon.*"
+ignore_missing_imports = true
+
 [tool.pymarkdown.extensions]
 front-matter = {enabled = true}
 

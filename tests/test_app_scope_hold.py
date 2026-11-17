@@ -21,7 +21,7 @@ from tornado.httpclient import AsyncHTTPClient, HTTPClientError
 from tests.redis_isolation import close_redis_of, suite_redis_prefix
 from tornadoapi_guard import SecurityHandler, SecurityMiddleware
 
-REDIS_URL = os.getenv("REDIS_URL") or "redis://localhost:6379"
+REDIS_URL = os.getenv("REDIS_URL") or "redis://localhost:6538"
 PROXY = "10.0.0.1"
 
 

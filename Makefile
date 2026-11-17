@@ -136,7 +136,7 @@ deptry:
 # Lint local (without Docker)
 .PHONY: local-test
 local-test:
-	@REDIS_URL=$${REDIS_URL:-redis://localhost:6379} \
+	@REDIS_URL=$${REDIS_URL:-redis://localhost:6538} \
 	uv run pytest -v --cov=tornadoapi_guard --cov-report=term-missing
 	@find . -type d \( -name "__pycache__" -o -name ".pytest_cache" -o -name ".ruff_cache" -o -name ".mypy_cache" \) -exec rm -rf {} + 2>/dev/null; find . -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete 2>/dev/null; true
 

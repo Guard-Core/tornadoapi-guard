@@ -7,12 +7,13 @@ from tornado.httputil import HTTPServerRequest
 from tornado.routing import PathMatches, Rule, RuleRouter
 from tornado.web import Application, RequestHandler
 
-import tornadoapi_guard.middleware as middleware_module
+import tornadoapi_guard._route_resolution as route_resolution_module
 from tornadoapi_guard._route_gate_host import (
     hold_route_gate_host,
     release_route_gate_host,
 )
-from tornadoapi_guard.middleware import _ROUTE_TEMPLATE_CACHE_SIZE, SecurityMiddleware
+from tornadoapi_guard._route_templates import _ROUTE_TEMPLATE_CACHE_SIZE
+from tornadoapi_guard.middleware import SecurityMiddleware
 
 
 class _Handler(RequestHandler):
@@ -58,13 +59,13 @@ def test_a_long_path_is_still_answered_from_the_cache(
 ) -> None:
     middleware = _middleware()
     calls: list[str] = []
-    original = middleware_module._matched_template
+    original = route_resolution_module._matched_template
 
     def counting(rules: Iterable[Rule], request: HTTPServerRequest) -> str | None:
         calls.append("match")
         return original(rules, request)
 
-    monkeypatch.setattr(middleware_module, "_matched_template", counting)
+    monkeypatch.setattr(route_resolution_module, "_matched_template", counting)
     miss, hit = _long_miss(0), "/long/" + "b" * 5000
 
     first = [middleware.route_template(path) for path in (miss, hit)]
@@ -123,13 +124,13 @@ def test_a_long_host_is_keyed_by_its_hash_and_still_answered_from_the_cache(
 ) -> None:
     middleware = _two_host_middleware()
     calls: list[str] = []
-    original = middleware_module._matched_template
+    original = route_resolution_module._matched_template
 
     def counting(rules: Iterable[Rule], request: HTTPServerRequest) -> str | None:
         calls.append("match")
         return original(rules, request)
 
-    monkeypatch.setattr(middleware_module, "_matched_template", counting)
+    monkeypatch.setattr(route_resolution_module, "_matched_template", counting)
     host = "h" * 5000 + ".example"
 
     first = _template_under(middleware, host, "/items/5")

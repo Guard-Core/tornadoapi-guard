@@ -16,7 +16,7 @@ from tornado.httpclient import AsyncHTTPClient
 from tests.redis_isolation import suite_redis_prefix
 from tornadoapi_guard import SecurityHandler, SecurityMiddleware
 
-REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379")
+REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6538")
 
 
 class _Page(SecurityHandler):
