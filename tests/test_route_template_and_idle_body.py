@@ -11,7 +11,7 @@ from guard_core.models import SecurityConfig
 from tornado.httpclient import AsyncHTTPClient, HTTPClientError
 from tornado.routing import PathMatches
 
-import tornadoapi_guard.middleware as middleware_module
+import tornadoapi_guard._route_resolution as route_resolution_module
 from tornadoapi_guard import SecurityHandler, SecurityMiddleware
 from tornadoapi_guard.adapters import TornadoGuardRequest
 
@@ -128,14 +128,14 @@ async def test_the_template_is_cached_until_the_route_count_changes(
     port, middleware = app
     await _status(port, "/echo")
     calls: list[str] = []
-    real = middleware_module._matched_template
+    real = route_resolution_module._matched_template
 
     def counting(rules: Any, request: Any) -> str | None:
         if rules is _application_of(middleware).default_router.rules:
             calls.append(request.path)
         return real(rules, request)
 
-    monkeypatch.setattr(middleware_module, "_matched_template", counting)
+    monkeypatch.setattr(route_resolution_module, "_matched_template", counting)
 
     middleware.route_template("/shop/cart.php")
     middleware.route_template("/shop/cart.php")
@@ -177,7 +177,7 @@ async def test_the_template_cache_drops_its_oldest_entry_at_the_limit(
 ) -> None:
     port, middleware = app
     await _status(port, "/echo")
-    monkeypatch.setattr(middleware_module, "_ROUTE_TEMPLATE_CACHE_SIZE", 2)
+    monkeypatch.setattr(route_resolution_module, "_ROUTE_TEMPLATE_CACHE_SIZE", 2)
 
     for path in ("/a.php", "/b.php", "/c.php"):
         middleware.route_template(path)

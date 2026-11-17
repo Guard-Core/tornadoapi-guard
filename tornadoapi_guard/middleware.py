@@ -2,33 +2,29 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import os
 import threading
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING
 
 from guard_core import apply_security_headers_settings
 from guard_core.adapter_support import (
-    Problem,
     capped_body_fetch_size,
     initialize_agent_handler,
     observe_sampled_key,
     resolve_inspect_cap,
 )
-from guard_core.core.behavioral import BehavioralContext, BehavioralProcessor
-from guard_core.core.bypass import BypassContext, BypassHandler
+from guard_core.core.behavioral import BehavioralProcessor
+from guard_core.core.bypass import BypassHandler
 from guard_core.core.checks.helpers import get_cached_detection_result
 from guard_core.core.checks.pipeline import SecurityCheckPipeline
-from guard_core.core.checks.route_prefixes import regex_route_prefix
 from guard_core.core.events import MetricsCollector, SecurityEventBus
 from guard_core.core.initialization import HandlerInitializer
-from guard_core.core.responses import ErrorResponseFactory, ResponseContext
+from guard_core.core.responses import ErrorResponseFactory
 from guard_core.core.routing import RouteConfigResolver, RoutingContext
-from guard_core.core.validation import RequestValidator, ValidationContext
+from guard_core.core.validation import RequestValidator
 from guard_core.decorators.base import BaseSecurityDecorator, RouteConfig
 from guard_core.exceptions import GuardRedisError
 from guard_core.handlers.cloud_handler import cloud_handler_for
@@ -43,32 +39,30 @@ from guard_core.utils import (
     extract_client_ip,
     setup_custom_logging,
 )
-from tornado.httputil import (
-    HTTPConnection,
-    HTTPHeaders,
-    HTTPServerRequest,
-    RequestStartLine,
-)
-from tornado.routing import Rule
 from tornado.web import (
     Application,
-    ErrorHandler,
-    HTTPError,
     RequestHandler,
-    StaticFileHandler,
 )
 
 from tornadoapi_guard import _declared_path_params as declared
 from tornadoapi_guard._declared_path_params import (
     report_declared_path_params,
 )
+from tornadoapi_guard._initialization import (
+    build_event_bus_and_contexts,
+    build_security_pipeline,
+)
 from tornadoapi_guard._route_gate_host import (
     hold_route_gate_host,
     hold_route_signature,
     release_route_gate_host,
     release_route_signature,
-    route_gate_host,
     route_signature,
+)
+from tornadoapi_guard._route_resolution import _RouteResolution
+from tornadoapi_guard._route_templates import (
+    _PathParamsCheck,
+    _RouteSignatures,
 )
 from tornadoapi_guard.adapters import (
     HeldBodyRequest,
@@ -89,140 +83,6 @@ def _load_agent_handler_class() -> Callable[[AgentConfig], AgentHandlerProtocol]
     from guard_agent import GuardAgentHandler
 
     return GuardAgentHandler
-
-
-def _path_params(
-    args: Sequence[str], kwargs: Mapping[str, str]
-) -> tuple[tuple[str, str], ...]:
-    params = [(str(index), value) for index, value in enumerate(args)]
-    params += list(kwargs.items())
-    return tuple(sorted(params))
-
-
-def _rule_prefixes(rules: Iterable[Rule]) -> list[str]:
-    prefixes: list[str] = []
-    for rule in rules:
-        nested = getattr(rule.target, "rules", None)
-        regex = getattr(rule.matcher, "regex", None)
-        if nested is not None and regex is None:
-            prefixes.extend(_rule_prefixes(nested))
-        elif nested is None and regex is not None:
-            prefixes.append(regex_route_prefix(regex.pattern))
-        else:
-            prefixes.append("/")
-    return prefixes
-
-
-_ROUTE_TEMPLATE_CACHE_SIZE = 4096
-_ROUTE_TEMPLATE_KEY_MAX_LENGTH = 256
-
-
-class _NoConnection(HTTPConnection):
-    def set_close_callback(self, callback: Callable[[], None]) -> None:
-        return None
-
-
-def _bounded_key_part(text: str) -> str | int:
-    return text if len(text) <= _ROUTE_TEMPLATE_KEY_MAX_LENGTH else hash(text)
-
-
-@dataclass
-class _PathParamsCheck:
-    signature: tuple[int, int] | None
-    problems: list[Problem]
-
-
-def _nested_rules(target: object) -> list[Rule] | None:
-    # A nested Application routes through its own default router, whose rules are
-    # the ones its requests match.
-    if isinstance(target, Application):
-        return target.default_router.rules
-    return getattr(target, "rules", None)
-
-
-@dataclass(frozen=True)
-class _NestedRules:
-    # Weak, because a router that holds `.application` would keep its parent alive.
-    owner: weakref.ref[object]
-    rules_id: int
-    length: int
-
-    def is_unchanged(self) -> bool:
-        owner = self.owner()
-        rules = None if owner is None else _nested_rules(owner)
-        return (
-            rules is not None
-            and id(rules) == self.rules_id
-            and len(rules) == self.length
-        )
-
-
-@dataclass(frozen=True)
-class _RouteSignature:
-    # Only ids and lengths: the top-level rules reach the Application through
-    # their router's `.application`, so holding the list would keep its key alive.
-    value: tuple[int, int]
-    top_length: int
-    nested: tuple[_NestedRules, ...]
-
-    def is_unchanged(self, rules: list[Rule]) -> bool:
-        return (
-            id(rules) == self.value[0]
-            and len(rules) == self.top_length
-            and all(container.is_unchanged() for container in self.nested)
-        )
-
-
-def _walk_route_signature(rules: list[Rule]) -> _RouteSignature:
-    nested: list[_NestedRules] = []
-
-    def count(level: list[Rule]) -> int:
-        total = 0
-        for rule in level:
-            total += 1
-            inner = _nested_rules(rule.target)
-            if inner is not None:
-                nested.append(
-                    _NestedRules(weakref.ref(rule.target), id(inner), len(inner))
-                )
-                total += count(inner)
-        return total
-
-    return _RouteSignature((id(rules), count(rules)), len(rules), tuple(nested))
-
-
-class _RouteSignatures:
-    """The rule signature per Application, walked again when a rule list changed."""
-
-    def __init__(self) -> None:
-        self._by_application: weakref.WeakKeyDictionary[
-            Application, _RouteSignature
-        ] = weakref.WeakKeyDictionary()
-
-    def of(self, application: Application) -> tuple[int, int] | None:
-        router = getattr(application, "default_router", None)
-        if router is None:
-            return None
-        known = self._by_application.get(application)
-        if known is None or not known.is_unchanged(router.rules):
-            known = _walk_route_signature(router.rules)
-            self._by_application[application] = known
-        return known.value
-
-
-def _matched_template(rules: Iterable[Rule], request: HTTPServerRequest) -> str | None:
-    for rule in rules:
-        if rule.matcher.match(request) is None:
-            continue
-        nested = _nested_rules(rule.target)
-        if nested is not None:
-            inner = _matched_template(nested, request)
-            if inner is not None:
-                return inner
-        regex = getattr(rule.matcher, "regex", None)
-        pattern = getattr(regex, "pattern", None)
-        return pattern if isinstance(pattern, str) else None
-    return None
 
 
 _INIT_OUTAGE_SAMPLE_WINDOW_SECONDS = 60
@@ -250,7 +110,16 @@ _PIPELINE_NOT_INITIALIZED = (
 )
 
 
-class SecurityMiddleware:
+class SecurityMiddleware(_RouteResolution):
+    # Built by build_event_bus_and_contexts, which __init__ calls.
+    event_bus: SecurityEventBus
+    metrics_collector: MetricsCollector
+    response_factory: ErrorResponseFactory
+    validator: RequestValidator
+    bypass_handler: BypassHandler
+    behavioral_processor: BehavioralProcessor
+    _global_throttle_rules: bool
+
     def __init__(self, *, config: SecurityConfig) -> None:
         self.config = config
         self.logger = setup_custom_logging(
@@ -260,7 +129,7 @@ class SecurityMiddleware:
         self.suspicious_request_counts: dict[str, dict[str, int]] = {}
         self.last_cleanup = time.time()
         self.rate_limit_handler = RateLimitManager(config)
-        self.guard_decorator: BaseSecurityDecorator | None = None
+        self.guard_decorator = None
 
         self._configure_security_headers(config)
 
@@ -280,12 +149,10 @@ class SecurityMiddleware:
             "pip install tornadoapi-guard[agent]",
         )
 
-        self.security_pipeline: SecurityCheckPipeline | None = None
-        self._routing_application: weakref.ref[Application] | None = None
-        self._route_template_cache: OrderedDict[
-            tuple[str | int, str | int], str | None
-        ] = OrderedDict()
-        self._route_template_signature: tuple[int, int] | None = None
+        self.security_pipeline = None
+        self._routing_application = None
+        self._route_template_cache = OrderedDict()
+        self._route_template_signature = None
 
         self._guard_response_factory = TornadoResponseFactory()
         self._cors_handler = CorsHandler(config)
@@ -328,57 +195,7 @@ class SecurityMiddleware:
         await self.handler_initializer.complete_decorator_adoption()
 
     def _build_event_bus_and_contexts(self) -> None:
-        if self.handler_initializer.composite_handler is not None:
-            self.event_bus = self.handler_initializer.build_event_bus(
-                geo_ip_handler=self.geo_ip_handler
-            )
-            self.metrics_collector = self.handler_initializer.build_metrics_collector()
-        else:
-            self.event_bus = SecurityEventBus(
-                self.agent_handler, self.config, self.geo_ip_handler
-            )
-            self.metrics_collector = MetricsCollector(self.agent_handler, self.config)
-
-        response_context = ResponseContext(
-            config=self.config,
-            logger=self.logger,
-            metrics_collector=self.metrics_collector,
-            agent_handler=self.agent_handler,
-            redis_handler=self.redis_handler,
-            guard_decorator=self.guard_decorator,
-            response_factory=self._guard_response_factory,
-        )
-        self.response_factory = ErrorResponseFactory(response_context)
-
-        validation_context = ValidationContext(
-            config=self.config,
-            logger=self.logger,
-            event_bus=self.event_bus,
-        )
-        self.validator = RequestValidator(validation_context)
-
-        bypass_context = BypassContext(
-            config=self.config,
-            logger=self.logger,
-            event_bus=self.event_bus,
-            route_resolver=self.route_resolver,
-            response_factory=self.response_factory,
-            validator=self.validator,
-        )
-        self.bypass_handler = BypassHandler(bypass_context)
-
-        behavioral_context = BehavioralContext(
-            config=self.config,
-            logger=self.logger,
-            event_bus=self.event_bus,
-            guard_decorator=self.guard_decorator,
-            behavior_tracker=self.handler_initializer.behavior_tracker,
-            middleware=self,
-        )
-        self.behavioral_processor = BehavioralProcessor(behavioral_context)
-        self._global_throttle_rules = any(
-            rule.action == "throttle" for rule in self.config.global_behavior_rules
-        )
+        build_event_bus_and_contexts(self)
 
     @property
     def guard_response_factory(self) -> TornadoResponseFactory:
@@ -395,14 +212,7 @@ class SecurityMiddleware:
         apply_security_headers_settings(security_headers_manager, config)
 
     def _build_security_pipeline(self) -> None:
-        from guard_core.core.checks import build_default_pipeline
-
-        pipeline = build_default_pipeline(self)
-        self.security_pipeline = pipeline
-        self.logger.info(
-            f"Security pipeline initialized with {len(pipeline)} checks: "
-            f"{pipeline.get_check_names()}"
-        )
+        build_security_pipeline(self)
 
     def set_decorator_handler(
         self, decorator_handler: BaseSecurityDecorator | None
@@ -441,148 +251,19 @@ class SecurityMiddleware:
         )
         return result
 
-    def _populate_guard_state(
-        self,
-        guard_request: TornadoGuardRequest,
-        handler: RequestHandler,
-    ) -> None:
-        app_decorator = self.guard_decorator or handler.application.settings.get(
-            "guard_decorator"
-        )
-        if app_decorator:
-            guard_request.state.guard_decorator = app_decorator
-
-        self._note_application(handler.application)
-        method_name = (handler.request.method or "get").lower()
-        endpoint = getattr(handler, method_name, None)
-        if endpoint is None:
-            return
-
-        route_id = getattr(endpoint, "_guard_route_id", None)
-        if route_id:
-            guard_request.state.guard_route_id = route_id
-
-        module = getattr(endpoint, "__module__", None)
-        qualname = getattr(endpoint, "__qualname__", None)
-        if module and qualname:
-            guard_request.state.guard_endpoint_id = f"{module}.{qualname}"
-
-        if getattr(self.security_pipeline, "needs_route_identity", False):
-            guard_request.state.guard_route_identity = (
-                (type(handler), method_name),
-                _path_params(handler.path_args, handler.path_kwargs),
-            )
-
-    def _note_application(self, application: Application) -> None:
-        # Weak, so the middleware never keeps an Application alive; the ref is
-        # rebuilt only when the application changes or the old one died.
-        current = self._routing_application
-        if current is None or current() is not application:
-            self._routing_application = weakref.ref(application)
-
-    def _live_application(self) -> Application | None:
-        reference = self._routing_application
-        return None if reference is None else reference()
-
     def resolve_route(
         self, path: str
     ) -> tuple[tuple[tuple[type, str], tuple[tuple[str, str], ...]], ...]:
-        application = self._live_application()
-        if application is None:
-            return ()
-        request = HTTPServerRequest(
-            start_line=RequestStartLine("GET", path, "HTTP/1.1"),
-            headers=HTTPHeaders({"Host": route_gate_host()}),
-        )
-        delegate = application.find_handler(request)
-        handler_class = getattr(delegate, "handler_class", ErrorHandler)
-        if issubclass(handler_class, ErrorHandler):
-            return ()
-        params = _path_params(
-            [arg.decode("utf-8", "replace") for arg in delegate.path_args],
-            {
-                name: value.decode("utf-8", "replace")
-                for name, value in delegate.path_kwargs.items()
-            },
-        )
-        return tuple(
-            ((handler_class, method.lower()), params)
-            for method in handler_class.SUPPORTED_METHODS
-            if getattr(handler_class, method.lower())
-            is not getattr(RequestHandler, method.lower())
-        )
+        return self._resolve_route_handlers(path)
 
     def route_template(self, path: str) -> str | None:
-        application = self._live_application()
-        if application is None:
-            return None
-        rules = application.default_router.rules
-        signature = route_signature() or self._route_signatures.of(application)
-        if signature != self._route_template_signature:
-            self._route_template_cache.clear()
-            self._route_template_signature = signature
-        cache = self._route_template_cache
-        host = route_gate_host()
-        # The lookup depends on the request's Host (virtual hosts), so the key does
-        # too. An attacker-sized path or Host is keyed by its hash (randomized per
-        # process, so a collision cannot be built): the cache holds at most 4096 short
-        # keys. Only a pair that is not cached under its own text pays for the length
-        # check.
-        raw = (host, path)
-        if raw in cache:
-            cache.move_to_end(raw)
-            return cache[raw]
-        key = (_bounded_key_part(host), _bounded_key_part(path))
-        if key != raw and key in cache:
-            cache.move_to_end(key)
-            return cache[key]
-        request = HTTPServerRequest(
-            start_line=RequestStartLine("GET", path, "HTTP/1.1"),
-            headers=HTTPHeaders({"Host": host}),
-        )
-        template = _matched_template(rules, request)
-        cache[key] = template
-        if len(cache) > _ROUTE_TEMPLATE_CACHE_SIZE:
-            cache.popitem(last=False)
-        return template
+        return self._route_template_of(path)
 
     async def static_file_exists(self, path: str) -> bool:
-        application = self._live_application()
-        if application is None:
-            return False
-        request = HTTPServerRequest(
-            start_line=RequestStartLine("GET", path, "HTTP/1.1"),
-            headers=HTTPHeaders({"Host": route_gate_host()}),
-            connection=_NoConnection(),
-        )
-        delegate = application.find_handler(request)
-        handler_class = getattr(delegate, "handler_class", None)
-        if not (
-            isinstance(handler_class, type)
-            and issubclass(handler_class, StaticFileHandler)
-        ):
-            return False
-        try:
-            handler = handler_class(application, request, **delegate.handler_kwargs)
-            raw = delegate.path_kwargs.get("path")
-            if raw is None:
-                raw = delegate.path_args[0] if delegate.path_args else b""
-            handler.path = handler.parse_url_path(handler.decode_argument(raw))
-            absolute = handler.get_absolute_path(handler.root, handler.path)
-            if os.path.isdir(absolute) and not path.endswith("/"):
-                # Tornado answers a directory without a trailing slash with a
-                # redirect, which is no file served and needs a connection to build.
-                return False
-            validated = handler.validate_absolute_path(handler.root, absolute)
-        except HTTPError:
-            return False
-        return validated is not None
+        return await self._static_file_exists(path)
 
     def static_route_prefixes(self) -> tuple[str, ...]:
-        application = self._live_application()
-        if application is None:
-            return ("/",)
-        return tuple(_rule_prefixes(application.default_router.rules))
+        return self._static_route_prefixes()
 
     def _inject_cors(
         self, response: GuardResponse, request_headers: Mapping[str, str]
