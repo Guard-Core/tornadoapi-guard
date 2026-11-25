@@ -208,6 +208,8 @@ class AccessPublicHealthHandler(SecurityHandler):
         self.write({"status": "public health endpoint"})
 ```
 
+`all` skips every check, including the banned-IP check, so a banned client reaches the route. Emergency mode stays enforced under `all`.
+
 . Common Bypass Scenarios
 -----------------------
 

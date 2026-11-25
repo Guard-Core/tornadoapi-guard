@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import re
+import sys
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
@@ -18,6 +20,11 @@ if TYPE_CHECKING:
 
 _DataReceived = Callable[[bytes], Awaitable[None] | None]
 
+_INT_MAX_STR_DIGITS = sys.get_int_max_str_digits()
+_INT_SAFE_DIGITS = re.compile(
+    rf"[0-9]{{1,{_INT_MAX_STR_DIGITS}}}" if _INT_MAX_STR_DIGITS else r"[0-9]+"
+)
+
 
 def streamed_body_is_declared(handler: RequestHandler) -> bool:
     headers = handler.request.headers
@@ -27,7 +34,9 @@ def streamed_body_is_declared(handler: RequestHandler) -> bool:
 
 def declared_length_of(handler: RequestHandler) -> int | None:
     declared = handler.request.headers.get("Content-Length", "").strip()
-    return int(declared) if declared.isascii() and declared.isdigit() else None
+    if _INT_SAFE_DIGITS.fullmatch(declared) is None:
+        return None
+    return int(declared)
 
 
 class StreamedBodyGuard:
