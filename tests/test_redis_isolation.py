@@ -105,14 +105,25 @@ def test_another_host_or_another_port_is_not_refused(
 
 
 def _run_in_a_fresh_interpreter(
-    redis_url: str | None, snippet: str
+    redis_url: str | None, snippet: str, extra_environment: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
+    # -I keeps the child away from PYTHONPATH and the working directory, where a
+    # harness that wraps the run (a sitecustomize that exports REDIS_URL) would reach
+    # it; the snippet puts the repository root on sys.path itself.
     environment = {k: v for k, v in os.environ.items() if k != "REDIS_URL"}
+    environment.update(extra_environment or {})
     if redis_url is not None:
         environment["REDIS_URL"] = redis_url
+    root = Path(__file__).resolve().parents[1]
     return subprocess.run(
-        [sys.executable, "-B", "-c", snippet],
-        cwd=Path(__file__).resolve().parents[1],
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            f"import sys; sys.path.insert(0, {str(root)!r})\n{snippet}",
+        ],
+        cwd=root,
         env=environment,
         capture_output=True,
         text=True,
@@ -123,7 +134,27 @@ def _run_in_a_fresh_interpreter(
 
 def test_with_redis_url_unset_the_suite_targets_port_6538() -> None:
     done = _run_in_a_fresh_interpreter(
-        None, "from tests.redis_isolation import REDIS_URL; print(REDIS_URL)"
+        None,
+        "sockets = []\n"
+        "sys.addaudithook(lambda e, a: sockets.append(a) if e == 'socket.connect' "
+        "else None)\n"
+        "from tests.redis_isolation import REDIS_URL\n"
+        "print(REDIS_URL, len(sockets))",
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["redis://localhost:6538", "0"]
+
+
+def test_a_sitecustomize_on_the_pythonpath_does_not_reach_the_fresh_interpreter(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "sitecustomize.py").write_text(
+        "import os\nos.environ['REDIS_URL'] = 'redis://127.0.0.1:1/0'\n"
+    )
+    done = _run_in_a_fresh_interpreter(
+        None,
+        "from tests.redis_isolation import REDIS_URL; print(REDIS_URL)",
+        {"PYTHONPATH": str(tmp_path)},
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "redis://localhost:6538"
