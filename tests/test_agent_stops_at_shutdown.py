@@ -7,6 +7,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -175,7 +176,9 @@ async def test_an_overrun_is_logged_once_by_the_adapter_not_by_the_engine(
         await middleware.shutdown()
 
     lines = [r for r in caplog.records if "did not finish stopping" in r.getMessage()]
-    assert [r.name for r in lines] == [middleware.logger.name]
+    assert [(r.name, Path(r.pathname).name) for r in lines] == [
+        (middleware.logger.name, "_agent_shutdown.py")
+    ]
 
 
 async def test_a_handler_without_a_config_is_bound_by_agent_stop_timeout(
