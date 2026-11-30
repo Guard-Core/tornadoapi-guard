@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterator
+from collections.abc import Awaitable, Iterator
 from dataclasses import dataclass, field
 
 import pytest
@@ -15,7 +15,6 @@ import tornado.web
 from guard_agent import GuardAgentHandler
 from guard_agent.models import SecurityEvent
 from guard_agent.transport import HTTPTransport
-from guard_core.core.initialization.handler_initializer import HandlerInitializer
 from guard_core.models import SecurityConfig
 from tornado.httpclient import AsyncHTTPClient, HTTPClientError
 
@@ -124,14 +123,83 @@ async def test_a_stop_that_never_returns_does_not_hang_the_shutdown(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    async def hang(self: HandlerInitializer) -> None:
+    async def hang(self: GuardAgentHandler) -> None:
         await asyncio.Event().wait()
 
     middleware = SecurityMiddleware(config=_config(stop_timeout=0.05))
     await middleware.initialize()
-    monkeypatch.setattr(HandlerInitializer, "shutdown_agent_integrations", hang)
+    monkeypatch.setattr(GuardAgentHandler, "stop", hang)
 
     with caplog.at_level(logging.WARNING):
         await middleware.shutdown()
 
     assert "did not finish stopping" in caplog.text
+
+
+async def test_a_stop_cut_at_its_bound_is_not_repeated_by_a_second_shutdown(
+    agent_wire: AgentWire,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def hang(self: GuardAgentHandler) -> None:
+        agent_wire.stops += 1
+        await asyncio.Event().wait()
+
+    middleware = SecurityMiddleware(config=_config(stop_timeout=0.05))
+    await middleware.initialize()
+    monkeypatch.setattr(GuardAgentHandler, "stop", hang)
+
+    with caplog.at_level(logging.WARNING):
+        await middleware.shutdown()
+        await middleware.shutdown()
+
+    assert agent_wire.stops == 1
+    assert caplog.text.count("did not finish stopping") == 1
+
+
+async def test_an_overrun_is_logged_once_by_the_adapter_not_by_the_engine(
+    agent_wire: AgentWire,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def hang(self: GuardAgentHandler) -> None:
+        await asyncio.Event().wait()
+
+    middleware = SecurityMiddleware(config=_config(stop_timeout=0.05))
+    await middleware.initialize()
+    monkeypatch.setattr(GuardAgentHandler, "stop", hang)
+
+    with caplog.at_level(logging.WARNING):
+        await middleware.shutdown()
+
+    lines = [r for r in caplog.records if "did not finish stopping" in r.getMessage()]
+    assert [r.name for r in lines] == [middleware.logger.name]
+
+
+async def test_a_handler_without_a_config_is_bound_by_agent_stop_timeout(
+    agent_wire: AgentWire, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bounds: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    async def spy(awaitable: Awaitable[object], timeout: float | None) -> object:
+        if "NoConfigAgent.stop" not in getattr(awaitable, "__qualname__", ""):
+            return await real_wait_for(awaitable, timeout)
+        assert timeout is not None
+        bounds.append(timeout)
+        return await real_wait_for(awaitable, 0.02)
+
+    class NoConfigAgent:
+        async def stop(self) -> None:
+            await asyncio.Event().wait()
+
+    middleware = SecurityMiddleware(config=_config(stop_timeout=2.0))
+    await middleware.initialize()
+    composite = middleware.handler_initializer.composite_handler
+    assert composite is not None
+    composite._handlers = [NoConfigAgent()]
+    monkeypatch.setattr(asyncio, "wait_for", spy)
+
+    await middleware.shutdown()
+
+    assert bounds == [3.0]
