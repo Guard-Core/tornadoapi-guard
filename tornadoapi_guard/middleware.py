@@ -45,6 +45,7 @@ from tornado.web import (
 )
 
 from tornadoapi_guard import _declared_path_params as declared
+from tornadoapi_guard._agent_shutdown import stop_agent_within_its_deadline
 from tornadoapi_guard._declared_path_params import (
     report_declared_path_params,
 )
@@ -599,6 +600,14 @@ class SecurityMiddleware(_RouteResolution):
 
     async def reset(self) -> None:
         await self.rate_limit_handler.reset()
+
+    async def shutdown(self) -> None:
+        """Flush and stop the guard agent. The host calls it once, after the server
+        has stopped and before `release_app`: Tornado never tells the application
+        that it is stopping. Calling it again, or with no agent, does nothing."""
+        await stop_agent_within_its_deadline(
+            self.handler_initializer, self.config, self.logger
+        )
 
     async def initialize(self) -> None:
         if not self.security_pipeline:

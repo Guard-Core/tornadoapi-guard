@@ -174,7 +174,9 @@ Releasing an app
 
 Tornado does not tell the application when its server stops, and this adapter uses no shutdown hook, so `SecurityMiddleware` never releases its app on its own: serving requests leaves the module-level default managers bound to the first app that took them. When a host stops a server, or a test suite builds several apps in one process, release each app's config explicitly. `release_app` is the same function guard-core exports, re-exported by the adapter.
 
-The host calls it once, after `server.stop()` and after the in-flight requests have drained, and before the IOLoop stops. This is a complete shutdown sequence:
+The same host step stops the guard agent: `await middleware.shutdown()` flushes what the agent buffered, deletes its liveness key and waits at most `agent_stop_timeout` (5 seconds when unset) plus one second, then logs a warning and goes on. Without it the agent is never stopped, because Tornado tells the application nothing and the agent runs on the IOLoop, so no exit hook can stop it: the events it held stay in Redis for the next start when Redis is enabled, and are lost otherwise.
+
+The host calls both once, after `server.stop()` and after the in-flight requests have drained, and before the IOLoop stops: `shutdown()` first, then `release_app`. This is a complete shutdown sequence:
 
 ```python
 import asyncio
@@ -211,6 +213,7 @@ async def main() -> None:
     await stop.wait()
     server.stop()
     await server.close_all_connections()
+    await middleware.shutdown()
     release_app(config)
     # asyncio.run stops the IOLoop when main returns, after the release
 

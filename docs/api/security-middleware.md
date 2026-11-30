@@ -125,6 +125,18 @@ async def reset(self) -> None:
     """
 ```
 
+shutdown
+--------
+
+```python
+async def shutdown(self) -> None:
+    """
+    Flush and stop the guard agent. Call once during shutdown, before release_app.
+    """
+```
+
+Waits at most `agent_stop_timeout` (5 seconds when unset) plus one second, then logs a warning and returns. Calling it again, or with no agent configured, does nothing.
+
 set_decorator_handler
 ---------------------
 
