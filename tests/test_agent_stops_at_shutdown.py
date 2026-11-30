@@ -7,6 +7,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Iterator
 from dataclasses import dataclass, field
+from typing import cast
 
 import pytest
 import tornado.httpserver
@@ -16,6 +17,7 @@ from guard_agent import GuardAgentHandler
 from guard_agent.models import SecurityEvent
 from guard_agent.transport import HTTPTransport
 from guard_core.models import SecurityConfig
+from guard_core.protocols.agent_protocol import AgentHandlerProtocol
 from tornado.httpclient import AsyncHTTPClient, HTTPClientError
 
 from tornadoapi_guard import SecurityHandler, SecurityMiddleware
@@ -197,7 +199,7 @@ async def test_a_handler_without_a_config_is_bound_by_agent_stop_timeout(
     await middleware.initialize()
     composite = middleware.handler_initializer.composite_handler
     assert composite is not None
-    composite._handlers = [NoConfigAgent()]
+    composite._handlers = [cast(AgentHandlerProtocol, NoConfigAgent())]
     monkeypatch.setattr(asyncio, "wait_for", spy)
 
     await middleware.shutdown()
