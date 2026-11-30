@@ -9,7 +9,7 @@ description: OpenTelemetry, Logfire, and event/metric/log muting for TornadoAPI 
 
 TornadoAPI Guard emits security events and request metrics through a composable telemetry pipeline provided by [guard-core](https://github.com/Guard-Core/guard-core). Events can be muted, metrics can be muted, individual security-check logs can be muted, and exports to OpenTelemetry and Logfire are opt-in.
 
-The middleware installs and tears down the telemetry pipeline automatically when `middleware.initialize()` and `middleware.shutdown()` are called - you only set fields on `SecurityConfig`.
+The middleware installs the telemetry pipeline when the host awaits `middleware.initialize()` and stops it, with the guard agent, when the host awaits `middleware.shutdown()`: Tornado never tells the application that it is stopping, so nothing else stops the agent. You only set fields on `SecurityConfig`.
 
 ## Two-tier model
 
