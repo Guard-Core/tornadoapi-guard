@@ -44,19 +44,37 @@ _REQUEST_DATA = re.compile(
 )
 
 # Every non-literal log argument of the package: the file, the enclosing function and
-# the argument as written, with what it holds. A new one fails the test until
-# someone reads it and adds it here.
+# the data leaves of the argument (see ``_leaves``), with what it holds. A new one
+# fails the test until someone reads it and adds it here.
 _TODAYS_ARGUMENTS = {
     (
-        "_agent_shutdown.py|stop_agent_within_its_deadline|overrun.seconds"
+        "_agent_shutdown.py|stop_agent_within_its_deadlin"
+        "e|Await(initializer.shutdown_agent_integrations("
+        "report_overruns=False, fallback_seconds=BoolOp(O"
+        "r(), config.agent_stop_timeout, _DEFAULT_AGENT_S"
+        "TOP_SECONDS))); BoolOp(Or(), config.agent_stop_t"
+        "imeout, _DEFAULT_AGENT_STOP_SECONDS); Or(); _DEF"
+        "AULT_AGENT_STOP_SECONDS; config; config.agent_st"
+        "op_timeout; initializer; initializer.shutdown_ag"
+        "ent_integrations; initializer.shutdown_agent_int"
+        "egrations(report_overruns=False, fallback_second"
+        "s=BoolOp(Or(), config.agent_stop_timeout, _DEFAU"
+        "LT_AGENT_STOP_SECONDS)); keyword(BoolOp(Or(), co"
+        "nfig.agent_stop_timeout, _DEFAULT_AGENT_STOP_SEC"
+        "ONDS)); keyword(False); overrun.seconds"
     ): "a duration in seconds",
     (
-        '_declared_path_params.py|report_declared_path_params|"; ".join(problems)'
+        "_declared_path_params.py|report_declared_path_pa"
+        "rams|'; '.join; '; '.join(problems); application"
+        "; declared_path_param_problems; declared_path_pa"
+        "ram_problems(application, guard_decorator); guar"
+        "d_decorator"
     ): "configuration problems that guard-core worded",
     (
-        '_initialization.py|build_security_pipeline|f"Sec'
-        "urity pipeline initialized with {len(pipeline)} "
-        'checks: " f"{pipeline.get_check_names()}"'
+        "_initialization.py|build_security_pipeline|build"
+        "_default_pipeline; build_default_pipeline(middle"
+        "ware); len; len(pipeline); pipeline; pipeline.ge"
+        "t_check_names; pipeline.get_check_names()"
     ): "the number and the names of the checks",
     (
         "middleware.py|_run_pre_processing|e"
@@ -135,6 +153,108 @@ def _fed_names(function: ast.AST) -> set[str]:
     return fed
 
 
+def _render(node: ast.AST) -> str:
+    """One node as text, the same on every interpreter (``ast.unparse`` is not)."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Constant):
+        return repr(node.value)
+    if isinstance(node, ast.Attribute):
+        return f"{_render(node.value)}.{node.attr}"
+    if isinstance(node, ast.Subscript):
+        return f"{_render(node.value)}[{_render(node.slice)}]"
+    if isinstance(node, ast.Call):
+        given = [_render(a) for a in node.args]
+        given += [f"{k.arg}={_render(k.value)}" for k in node.keywords]
+        return f"{_render(node.func)}({', '.join(given)})"
+    if isinstance(node, ast.JoinedStr):
+        parts = (
+            _render(v.value) for v in node.values if isinstance(v, ast.FormattedValue)
+        )
+        return f"f({', '.join(parts)})"
+    children = (
+        _render(c)
+        for c in ast.iter_child_nodes(node)
+        if not isinstance(c, ast.expr_context)
+    )
+    return f"{type(node).__name__}({', '.join(children)})"
+
+
+def _local_values(function: ast.AST) -> dict[str, list[ast.expr]]:
+    values: dict[str, list[ast.expr]] = {}
+    for node in _own_nodes(function):
+        pairs: list[tuple[list[ast.expr], ast.expr]] = []
+        if isinstance(node, ast.Assign):
+            pairs = [(node.targets, node.value)]
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)) and node.value:
+            pairs = [([node.target], node.value)]
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            pairs = [([node.target], node.iter)]
+        elif isinstance(node, ast.NamedExpr):
+            pairs = [([node.target], node.value)]
+        for targets, value in pairs:
+            for target in targets:
+                for name in ast.walk(target):
+                    if isinstance(name, ast.Name):
+                        values.setdefault(name.id, []).append(value)
+    return values
+
+
+def _leaves(
+    node: ast.AST, values: dict[str, list[ast.expr]], resolving: frozenset[str]
+) -> set[str]:
+    """The data an argument is built from: the names (resolved through the local
+    assignments of the function, transitively), attributes, calls and subscripts it
+    holds; the literal parts of a message are dropped."""
+    if isinstance(node, ast.Constant):
+        return set()
+    if isinstance(node, ast.Name):
+        if node.id in values and node.id not in resolving:
+            return {
+                leaf
+                for value in values[node.id]
+                for leaf in _leaves(value, values, resolving | {node.id})
+            }
+        return set() if node.id in {"self", "cls"} else {node.id}
+    own = (
+        set()
+        if isinstance(node, (ast.JoinedStr, ast.FormattedValue))
+        else {_render(node)}
+    )
+    return own.union(
+        *(
+            _leaves(child, values, resolving)
+            for child in ast.iter_child_nodes(node)
+            if not isinstance(child, ast.expr_context)
+        )
+    )
+
+
+def _is_constant_text(node: ast.expr) -> bool:
+    if isinstance(node, ast.JoinedStr):
+        return not any(isinstance(v, ast.FormattedValue) for v in node.values)
+    return isinstance(node, ast.Constant)
+
+
+def argument_keys(source: str, relative: str) -> set[str]:
+    """``file|function|data leaves`` of every non-literal log argument."""
+    tree = ast.parse(source)
+    keys = set()
+    for function in ast.walk(tree):
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        values = _local_values(function)
+        for node in _own_nodes(function):
+            if not isinstance(node, ast.Call):
+                continue
+            for argument in _arguments(node):
+                if _is_constant_text(argument):
+                    continue
+                leaves = "; ".join(sorted(_leaves(argument, values, frozenset())))
+                keys.add(f"{relative}|{function.name}|{leaves or '<constant>'}")
+    return keys
+
+
 def _shown(source: str, node: ast.expr) -> str:
     return " ".join((ast.get_source_segment(source, node) or ast.unparse(node)).split())
 
@@ -186,17 +306,22 @@ def test_no_log_call_of_the_adapter_prints_request_data_outside_a_helper() -> No
 
 def test_every_log_argument_of_the_adapter_is_one_of_todays() -> None:
     keys = {
-        f"{relative}|{function}|{_shown(source, argument)}"
+        key
         for relative, source in _package_sources().items()
-        for function, _, argument, _ in _log_arguments(source)
-        if not isinstance(argument, ast.Constant)
-        and not (
-            isinstance(argument, ast.JoinedStr)
-            and not any(isinstance(v, ast.FormattedValue) for v in argument.values)
-        )
+        for key in argument_keys(source, relative)
     }
     assert sorted(keys - set(_TODAYS_ARGUMENTS)) == []
     assert sorted(set(_TODAYS_ARGUMENTS) - keys) == []
+
+
+def test_rewording_a_message_keeps_its_key_and_a_new_data_source_changes_it() -> None:
+    shape = "def f(x, request):\n    message = f'{}'\n    logger.warning(message)\n"
+    before = shape.format("bad {x}")
+    reworded = shape.format("a different {x} text")
+    wider = shape.format('bad {x} {request.headers["x-secret"]}')
+
+    assert argument_keys(before, "m.py") == argument_keys(reworded, "m.py")
+    assert argument_keys(before, "m.py") != argument_keys(wider, "m.py")
 
 
 _PLANTS = {
